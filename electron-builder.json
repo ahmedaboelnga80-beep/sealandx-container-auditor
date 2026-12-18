@@ -1,0 +1,25 @@
+{
+  "appId": "com.sealandx.container.auditor",
+  "productName": "Sealandx Container Auditor",
+  "directories": {
+    "output": "release"
+  },
+  "files": [
+    "dist/**/*",
+    "electron/**/*",
+    "assets/icon.ico",
+    "assets/icon.png",
+    "package.json"
+  ],
+  "win": {
+    "target": [
+      {
+        "target": "portable",
+        "arch": ["x64"]
+      }
+    ],
+    "icon": "assets/icon.ico",
+    "artifactName": "Sealandx-Container-Auditor.exe"
+  },
+  "asar": true
+}

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+release/
+*.log
+.DS_Store
+Thumbs.db
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+test-output/

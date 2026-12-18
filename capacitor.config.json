@@ -1,0 +1,10 @@
+{
+  "appId": "com.sealandx.containerauditor",
+  "appName": "Sealandx Auditor",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#0B192C"
+  }
+}

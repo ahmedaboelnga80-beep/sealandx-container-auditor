@@ -1,0 +1,27 @@
+{
+  "name": "Sealandx Container Auditor - مراجعة الحاويات",
+  "short_name": "مراجعة الحاويات",
+  "description": "برنامج مراجعة ومطابقة تقارير الحاويات اليومية (PDF) مع شيت الإكسيل - يعمل أوفلاين بالكامل",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0B192C",
+  "theme_color": "#0B192C",
+  "lang": "ar",
+  "dir": "rtl",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

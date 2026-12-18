@@ -1,0 +1,35 @@
+@import "tailwindcss";
+
+@layer base {
+  html {
+    font-family: 'Segoe UI', 'Tajawal', 'Cairo', -apple-system, BlinkMacSystemFont, 'SF Pro Arabic', Tahoma, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}
+
+/* Clean custom scrollbars for wide audit tables */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #94a3b8;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #64748b;
+}
+
+.mono-ltr {
+  font-family: ui-monospace, 'Cascadia Code', 'Consolas', 'SF Mono', monospace;
+  direction: ltr;
+  unicode-bidi: isolate;
+}
