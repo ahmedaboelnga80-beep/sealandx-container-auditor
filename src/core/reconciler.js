@@ -3,29 +3,73 @@ import { compactInspectorKey, inspectorNameSimilarity } from './normalizer.js';
 export const INSPECTOR_AUTO = '__AUTO__';
 export const INSPECTOR_ALL = '__ALL__';
 export const DATE_ALL = '__ALL__';
+export const DATE_PER_PDF = '__PER_PDF__';
 
 /**
  * Determine the best default target date given Excel dates and uploaded PDFs.
+ * If uploaded PDFs span 2+ distinct dates, automatically choose DATE_PER_PDF (multi-day/monthly batch audit).
  */
 export function resolveDefaultDate(excelParsed, pdfList = []) {
   const excelDates = excelParsed?.availableDates || [];
   const excelDateSet = new Set(excelDates);
 
-  // 1. Prefer a date detected from uploaded PDFs that also exists in Excel
   const pdfDates = pdfList.map((p) => p.detectedDate).filter(Boolean);
-  for (const d of pdfDates) {
-    if (excelDateSet.has(d)) return d;
+  const matchingUniqueDates = [...new Set(pdfDates.filter((d) => excelDateSet.has(d)))];
+
+  if (matchingUniqueDates.length >= 2) {
+    return DATE_PER_PDF;
   }
-  // 2. Otherwise first PDF detected date
-  if (pdfDates.length > 0) return pdfDates[0];
-  // 3. Otherwise latest date in Excel
+  if (matchingUniqueDates.length === 1) {
+    return matchingUniqueDates[0];
+  }
+
+  const allUniquePdfDates = [...new Set(pdfDates)];
+  if (allUniquePdfDates.length >= 2) {
+    return DATE_PER_PDF;
+  }
+  if (allUniquePdfDates.length === 1) {
+    return allUniquePdfDates[0];
+  }
   if (excelDates.length > 0) return excelDates[0];
   return DATE_ALL;
 }
 
 /**
+ * Build fast O(1) lookup structures for a list of Excel rows.
+ */
+function buildRowSliceIndex(rows) {
+  const byContainer = new Map();
+  const byInspector = new Map();
+
+  for (const row of rows) {
+    if (!byContainer.has(row.container)) byContainer.set(row.container, []);
+    byContainer.get(row.container).push(row);
+
+    const key = row.inspectorKey || '__UNASSIGNED__';
+    if (!byInspector.has(key)) {
+      byInspector.set(key, {
+        key,
+        displayName: row.inspector || '(بدون مفتش)',
+        rawVariants: new Set(),
+        rows: [],
+        containerSet: new Set(),
+        byContainer: new Map(),
+      });
+    }
+    const grp = byInspector.get(key);
+    if (row.rawInspector !== '') grp.rawVariants.add(String(row.rawInspector));
+    grp.rows.push(row);
+    grp.containerSet.add(row.container);
+    if (!grp.byContainer.has(row.container)) grp.byContainer.set(row.container, []);
+    grp.byContainer.get(row.container).push(row);
+  }
+
+  return { rows, byContainer, byInspector };
+}
+
+/**
  * Auto-detect which Excel inspector a PDF belongs to using:
- *   1) Container overlap with Excel rows on targetDate
+ *   1) Container overlap with Excel rows on the PDF's target date
  *   2) Name similarity from PDF header lines / detectedInspector / filename
  */
 export function detectPdfInspector(pdf, dateRowsByInspector, allInspectorsList) {
@@ -49,7 +93,6 @@ export function detectPdfInspector(pdf, dateRowsByInspector, allInspectorsList) 
     key: g.key,
     name: g.displayName,
   }));
-  // Include inspectors from other dates as secondary fallback
   const seenKeys = new Set(candidates.map((c) => c.key));
   for (const insp of allInspectorsList || []) {
     const k = compactInspectorKey(insp);
@@ -75,8 +118,6 @@ export function detectPdfInspector(pdf, dateRowsByInspector, allInspectorsList) 
     }
   }
 
-  // Combined decision:
-  // If strong container overlap (>= 2 containers or >= 30% of PDF) exists, trust overlap!
   const overlapRatio = pdfUnique.size > 0 ? bestOverlap.count / pdfUnique.size : 0;
   const strongOverlap = bestOverlap.count >= 2 || (pdfUnique.size > 0 && overlapRatio >= 0.3);
 
@@ -161,14 +202,10 @@ function compareFields(pdfRec, excelRow) {
   ];
 
   for (const c of checks) {
-    // Both empty -> no mismatch
     if (!c.pdfVal && !c.excelVal) continue;
-    // Both present and equal -> ok
     if (c.pdfVal && c.excelVal && c.pdfVal === c.excelVal) continue;
-    // PDF empty (N/A) but Excel filled -> not an error (Excel is actually more complete)
     if (!c.pdfVal && c.excelVal) continue;
 
-    // Either value differs OR Excel is missing a value that PDF has
     diffs.push({
       field: c.field,
       label: c.label,
@@ -183,7 +220,8 @@ function compareFields(pdfRec, excelRow) {
 }
 
 /**
- * Full container audit reconciliation across 1 or multiple PDFs against an Excel sheet.
+ * Full container audit reconciliation supporting 1 to 100+ PDFs (single-day or multi-day/monthly)
+ * against an Excel sheet.
  *
  * @param {object} excelParsed - Result of parseExcelSheet()
  * @param {Array<object>} pdfEntries - Array of { id, parsed, selectedInspector }
@@ -192,73 +230,108 @@ function compareFields(pdfRec, excelRow) {
 export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
   const allRows = excelParsed?.rows || [];
   const targetDate = options.targetDate || resolveDefaultDate(excelParsed, pdfEntries.map((e) => e.parsed));
-  const filterByDate = targetDate && targetDate !== DATE_ALL;
+  const isPerPdfDateMode = targetDate === DATE_PER_PDF;
+  const filterBySingleDate = Boolean(targetDate && targetDate !== DATE_ALL && !isPerPdfDateMode);
 
-  const dateRows = filterByDate ? allRows.filter((r) => r.date === targetDate) : allRows;
-
-  // 1. Index Excel rows
+  // 1. Pre-index all Excel rows globally and by date in a single O(N) pass
   const allByContainer = new Map();
+  const rowsByDateMap = new Map();
+
   for (const row of allRows) {
     if (!allByContainer.has(row.container)) allByContainer.set(row.container, []);
     allByContainer.get(row.container).push(row);
+
+    const dKey = row.date || '__NO_DATE__';
+    if (!rowsByDateMap.has(dKey)) rowsByDateMap.set(dKey, []);
+    rowsByDateMap.get(dKey).push(row);
   }
 
-  const dateByContainer = new Map();
-  const dateRowsByInspector = new Map();
+  // Lazy cache for per-date slice indices
+  const sliceIndexCache = new Map();
+  function getSliceIndexForDate(dateKey) {
+    const key = dateKey || DATE_ALL;
+    if (sliceIndexCache.has(key)) return sliceIndexCache.get(key);
+    const sliceRows = key === DATE_ALL ? allRows : rowsByDateMap.get(key) || [];
+    const idx = buildRowSliceIndex(sliceRows);
+    sliceIndexCache.set(key, idx);
+    return idx;
+  }
 
-  for (const row of dateRows) {
-    if (!dateByContainer.has(row.container)) dateByContainer.set(row.container, []);
-    dateByContainer.get(row.container).push(row);
-
-    const key = row.inspectorKey || '__UNASSIGNED__';
-    if (!dateRowsByInspector.has(key)) {
-      dateRowsByInspector.set(key, {
-        key,
-        displayName: row.inspector || '(بدون مفتش)',
-        rawVariants: new Set(),
-        rows: [],
-        containerSet: new Set(),
-        byContainer: new Map(),
-      });
+  // Determine active Excel scope for global stats & duplicates
+  let scopedDates = [];
+  let scopedExcelRows = [];
+  if (filterBySingleDate) {
+    scopedDates = [targetDate];
+    scopedExcelRows = rowsByDateMap.get(targetDate) || [];
+  } else if (isPerPdfDateMode) {
+    const pdfDateSet = new Set(pdfEntries.map((e) => e.parsed?.detectedDate).filter(Boolean));
+    if (pdfDateSet.size > 0) {
+      scopedDates = [...pdfDateSet].sort((a, b) => b.localeCompare(a));
+      scopedExcelRows = allRows.filter((r) => pdfDateSet.has(r.date));
+    } else {
+      scopedDates = [...rowsByDateMap.keys()].filter((d) => d !== '__NO_DATE__').sort((a, b) => b.localeCompare(a));
+      scopedExcelRows = allRows;
     }
-    const grp = dateRowsByInspector.get(key);
-    if (row.rawInspector !== '') grp.rawVariants.add(String(row.rawInspector));
-    grp.rows.push(row);
-    grp.containerSet.add(row.container);
-    if (!grp.byContainer.has(row.container)) grp.byContainer.set(row.container, []);
-    grp.byContainer.get(row.container).push(row);
+  } else {
+    scopedDates = [...rowsByDateMap.keys()].filter((d) => d !== '__NO_DATE__').sort((a, b) => b.localeCompare(a));
+    scopedExcelRows = allRows;
   }
 
-  // Global same-day Excel duplicates
+  const globalScopeSlice = filterBySingleDate
+    ? getSliceIndexForDate(targetDate)
+    : buildRowSliceIndex(scopedExcelRows);
+
+  // Global same-day Excel duplicates (checked per-date so two inspections on different days aren't falsely flagged!)
   const excelDateDuplicates = [];
-  for (const [container, rows] of dateByContainer.entries()) {
-    if (rows.length > 1) {
-      const distinctInspectors = [...new Set(rows.map((r) => r.inspector || '(بدون مفتش)'))];
-      excelDateDuplicates.push({
-        source: 'excel',
-        scope: distinctInspectors.length > 1 ? 'cross_inspector' : 'same_inspector',
-        container,
-        count: rows.length,
-        inspectors: distinctInspectors,
-        rows,
-      });
+  const datesToCheckDups = filterBySingleDate
+    ? [targetDate]
+    : scopedDates.length > 0
+    ? scopedDates
+    : [DATE_ALL];
+
+  for (const d of datesToCheckDups) {
+    const slice = getSliceIndexForDate(d);
+    for (const [container, rows] of slice.byContainer.entries()) {
+      if (rows.length > 1) {
+        const distinctInspectors = [...new Set(rows.map((r) => r.inspector || '(بدون مفتش)'))];
+        excelDateDuplicates.push({
+          source: 'excel',
+          date: d === DATE_ALL ? '' : d,
+          scope: distinctInspectors.length > 1 ? 'cross_inspector' : 'same_inspector',
+          container,
+          count: rows.length,
+          inspectors: distinctInspectors,
+          rows,
+        });
+      }
     }
   }
 
-  // Formatting anomalies on targetDate
-  const dateFormattingAnomalies = dateRows.filter((r) => r.hasFormattingAnomaly || !r.isValidISO);
-  // Missing cells on targetDate
-  const dateMissingCellRows = dateRows.filter((r) => r.missingFields.length > 0);
+  // Formatting anomalies & missing cells within audited Excel scope
+  const dateFormattingAnomalies = scopedExcelRows.filter((r) => r.hasFormattingAnomaly || !r.isValidISO);
+  const dateMissingCellRows = scopedExcelRows.filter((r) => r.missingFields.length > 0);
 
-  // 2. Resolve inspector assignment for each PDF & run per-PDF reconciliation
+  // 2. Resolve date & inspector assignment per PDF and run per-PDF reconciliation
   const perPdfResults = [];
-  const pdfContainerPresence = new Map(); // container -> [{ pdfId, fileName, inspectorName, pdfNo, page }]
-  const pdfContainersByInspectorKey = new Map(); // inspectorKey -> Set<container>
-  const pdfsByInspectorKey = new Map(); // inspectorKey -> pdfMeta[]
+  // Track cross-PDF duplicates per (date, container) so same container on different dates isn't a false duplicate
+  const pdfContainerPresence = new Map();
+  // Union of PDF containers per (effectiveDate || ALL) + inspectorKey
+  const pdfContainersByDateInspector = new Map();
+  const pdfsByDateInspector = new Map();
 
   for (const entry of pdfEntries) {
     const pdf = entry.parsed;
     const requestedInspector = entry.selectedInspector || INSPECTOR_AUTO;
+
+    const effectiveDate = isPerPdfDateMode
+      ? pdf.detectedDate || DATE_ALL
+      : filterBySingleDate
+      ? targetDate
+      : DATE_ALL;
+
+    const slice = getSliceIndexForDate(effectiveDate);
+    const dateByContainer = slice.byContainer;
+    const dateRowsByInspector = slice.byInspector;
 
     let resolvedInspectorName = '';
     let resolvedInspectorKey = INSPECTOR_ALL;
@@ -293,20 +366,28 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
     const inspectorGroup =
       resolvedInspectorKey !== INSPECTOR_ALL ? dateRowsByInspector.get(resolvedInspectorKey) : null;
 
-    // Track internal PDF duplicates
+    // Track internal PDF duplicates & cross-PDF presence
     const seenInPdf = new Map();
     for (const rec of pdf.records) {
       if (!seenInPdf.has(rec.container)) seenInPdf.set(rec.container, []);
       seenInPdf.get(rec.container).push(rec);
 
-      if (!pdfContainerPresence.has(rec.container)) pdfContainerPresence.set(rec.container, []);
-      pdfContainerPresence.get(rec.container).push({
+      const presenceKey = isPerPdfDateMode ? `${effectiveDate}::${rec.container}` : rec.container;
+      if (!pdfContainerPresence.has(presenceKey)) {
+        pdfContainerPresence.set(presenceKey, {
+          container: rec.container,
+          date: effectiveDate === DATE_ALL ? '' : effectiveDate,
+          occurrences: [],
+        });
+      }
+      pdfContainerPresence.get(presenceKey).occurrences.push({
         pdfId: entry.id,
         fileName: pdf.fileName,
         inspectorName: resolvedInspectorName || pdf.detectedInspector || '—',
         pdfNo: rec.pdfNo,
         page: rec.page,
         time: rec.time,
+        date: effectiveDate === DATE_ALL ? '' : effectiveDate,
       });
     }
 
@@ -318,6 +399,7 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
           pdfId: entry.id,
           fileName: pdf.fileName,
           inspectorName: resolvedInspectorName || pdf.detectedInspector || '—',
+          date: effectiveDate === DATE_ALL ? '' : effectiveDate,
           container,
           count: recs.length,
           records: recs,
@@ -325,15 +407,20 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
       }
     }
 
-    // Track union of PDF containers per resolved inspector (supports split multi-PDF per inspector)
+    // Track union of PDF containers per (effectiveDate, resolvedInspectorKey)
     if (resolvedInspectorKey !== INSPECTOR_ALL) {
-      if (!pdfContainersByInspectorKey.has(resolvedInspectorKey)) {
-        pdfContainersByInspectorKey.set(resolvedInspectorKey, new Set());
-        pdfsByInspectorKey.set(resolvedInspectorKey, []);
+      const diKey = `${effectiveDate}::${resolvedInspectorKey}`;
+      if (!pdfContainersByDateInspector.has(diKey)) {
+        pdfContainersByDateInspector.set(diKey, {
+          effectiveDate,
+          inspectorKey: resolvedInspectorKey,
+          containerSet: new Set(),
+        });
+        pdfsByDateInspector.set(diKey, []);
       }
-      const cSet = pdfContainersByInspectorKey.get(resolvedInspectorKey);
+      const cSet = pdfContainersByDateInspector.get(diKey).containerSet;
       for (const rec of pdf.records) cSet.add(rec.container);
-      pdfsByInspectorKey.get(resolvedInspectorKey).push({
+      pdfsByDateInspector.get(diKey).push({
         pdfId: entry.id,
         fileName: pdf.fileName,
         totalRecords: pdf.totalRecords,
@@ -341,7 +428,7 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
       });
     }
 
-    // Classify every unique container (and keep exact PDF record reference)
+    // Classify every unique container in this PDF
     const matched = [];
     const missingCompletely = [];
     const wrongInspector = [];
@@ -356,6 +443,7 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
       const baseItem = {
         pdfId: entry.id,
         fileName: pdf.fileName,
+        pdfDate: effectiveDate === DATE_ALL ? '' : effectiveDate,
         pdfInspector: resolvedInspectorName || pdf.detectedInspector || '—',
         container: rec.container,
         pdfRecord: rec,
@@ -389,7 +477,7 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
         continue;
       }
 
-      // Not found under target inspector on targetDate -> check same date under ANY other inspector
+      // Not found under target inspector on effectiveDate -> check same date under ANY other inspector
       const sameDateOtherRows = dateByContainer.get(rec.container) || [];
       if (sameDateOtherRows.length > 0) {
         wrongInspector.push({
@@ -402,7 +490,7 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
         continue;
       }
 
-      // Not found on targetDate -> check ENTIRE Excel sheet (other dates)
+      // Not found on effectiveDate -> check ENTIRE Excel sheet (other dates)
       const otherDateRows = allByContainer.get(rec.container) || [];
       if (otherDateRows.length > 0) {
         wrongDate.push({
@@ -425,7 +513,6 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
       });
     }
 
-    // Per-PDF extra in Excel (relative to this PDF alone; aggregated inspector-level extra is also computed below)
     const extraInExcel = [];
     if (inspectorGroup) {
       for (const row of inspectorGroup.rows) {
@@ -433,6 +520,7 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
           extraInExcel.push({
             pdfId: entry.id,
             fileName: pdf.fileName,
+            pdfDate: effectiveDate === DATE_ALL ? '' : effectiveDate,
             inspectorName: inspectorGroup.displayName,
             container: row.container,
             excelRow: row,
@@ -446,6 +534,7 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
       fileName: pdf.fileName,
       pageCount: pdf.pageCount,
       detectedDate: pdf.detectedDate,
+      effectiveDate: effectiveDate === DATE_ALL ? '' : effectiveDate,
       detectedInspector: pdf.detectedInspector,
       isScannedWarning: pdf.isScannedWarning,
       resolvedInspectorName: resolvedInspectorName || '(كل المفتشين)',
@@ -455,7 +544,7 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
       overlapCount,
       pdfTotalRecords: pdf.totalRecords,
       pdfUniqueCount: pdf.uniqueCount,
-      excelInspectorRows: inspectorGroup ? inspectorGroup.rows.length : dateRows.length,
+      excelInspectorRows: inspectorGroup ? inspectorGroup.rows.length : slice.rows.length,
       excelInspectorUnique: inspectorGroup ? inspectorGroup.containerSet.size : dateByContainer.size,
       matched,
       missingCompletely,
@@ -467,39 +556,44 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
     });
   }
 
-  // 3. Cross-PDF duplicates (same container appears in >= 2 distinct PDFs)
+  // 3. Cross-PDF duplicates
   const crossPdfDuplicates = [];
-  for (const [container, occurrences] of pdfContainerPresence.entries()) {
-    const distinctPdfIds = new Set(occurrences.map((o) => o.pdfId));
+  for (const entry of pdfContainerPresence.values()) {
+    const distinctPdfIds = new Set(entry.occurrences.map((o) => o.pdfId));
     if (distinctPdfIds.size > 1) {
       crossPdfDuplicates.push({
         source: 'cross_pdf',
-        container,
-        count: occurrences.length,
+        container: entry.container,
+        date: entry.date,
+        count: entry.occurrences.length,
         pdfCount: distinctPdfIds.size,
-        occurrences,
+        occurrences: entry.occurrences,
       });
     }
   }
 
-  // 4. Aggregated Extra in Excel (computed per inspector across ALL uploaded PDFs for that inspector,
-  // so an inspector with 2 split PDFs doesn't create false "extra" rows!)
+  // 4. Aggregated Extra in Excel (computed per (effectiveDate, inspectorKey) across ALL linked PDFs)
   const aggregatedExtraInExcel = [];
-  for (const [inspKey, pdfContainerSet] of pdfContainersByInspectorKey.entries()) {
-    const grp = dateRowsByInspector.get(inspKey);
+  for (const [diKey, meta] of pdfContainersByDateInspector.entries()) {
+    const slice = getSliceIndexForDate(meta.effectiveDate);
+    const grp = slice.byInspector.get(meta.inspectorKey);
     if (!grp) continue;
-    const linkedPdfs = pdfsByInspectorKey.get(inspKey) || [];
-    const linkedFileNames = linkedPdfs.map((p) => p.fileName).join(' + ');
+    const linkedPdfs = pdfsByDateInspector.get(diKey) || [];
+    const linkedFileNames =
+      linkedPdfs.length <= 2
+        ? linkedPdfs.map((p) => p.fileName).join(' + ')
+        : `${linkedPdfs[0].fileName} (+${linkedPdfs.length - 1} ملفات)`;
     const linkedPdfIds = linkedPdfs.map((p) => p.pdfId);
 
     for (const row of grp.rows) {
-      if (!pdfContainerSet.has(row.container)) {
+      if (!meta.containerSet.has(row.container)) {
         aggregatedExtraInExcel.push({
           pdfId: linkedPdfIds[0] || '',
           linkedPdfIds,
           fileName: linkedFileNames,
+          pdfDate: meta.effectiveDate === DATE_ALL ? '' : meta.effectiveDate,
           inspectorName: grp.displayName,
-          inspectorKey: inspKey,
+          inspectorKey: meta.inspectorKey,
           container: row.container,
           excelRow: row,
         });
@@ -507,25 +601,24 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
     }
   }
 
-  // 5. Daily Inspectors Summary Table (every inspector in Excel on targetDate + any unmatched PDF inspector)
+  // 5. Inspectors Summary Table (aggregated across scopedExcelRows by inspectorKey)
   const inspectorsSummary = [];
   const handledInspectorKeys = new Set();
 
-  for (const [inspKey, grp] of dateRowsByInspector.entries()) {
+  for (const [inspKey, grp] of globalScopeSlice.byInspector.entries()) {
     handledInspectorKeys.add(inspKey);
     const linkedResults = perPdfResults.filter((r) => r.resolvedInspectorKey === inspKey);
     const hasPdf = linkedResults.length > 0;
-    const pdfUniqueSet = pdfContainersByInspectorKey.get(inspKey) || new Set();
 
     const matchedCount = linkedResults.reduce((acc, r) => acc + r.matched.length, 0);
     const missingCount = linkedResults.reduce((acc, r) => acc + r.missingCompletely.length, 0);
     const wrongInspCount = linkedResults.reduce((acc, r) => acc + r.wrongInspector.length, 0);
     const wrongDateCount = linkedResults.reduce((acc, r) => acc + r.wrongDate.length, 0);
     const mismatchCount = linkedResults.reduce((acc, r) => acc + r.fieldMismatches.length, 0);
-    const extraCount = hasPdf
-      ? grp.rows.filter((r) => !pdfUniqueSet.has(r.container)).length
-      : 0;
-    const excelDupCount = grp.rows.length - grp.containerSet.size;
+    const extraCount = aggregatedExtraInExcel.filter((x) => x.inspectorKey === inspKey).length;
+    const excelDupCount = excelDateDuplicates.filter((d) =>
+      d.rows.some((r) => (r.inspectorKey || '__UNASSIGNED__') === inspKey)
+    ).length;
     const missingCellCount = grp.rows.filter((r) => r.missingFields.length > 0).length;
 
     let auditStatus = 'pending_pdf';
@@ -547,7 +640,7 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
       hasPdf,
       pdfFiles: linkedResults.map((r) => ({ pdfId: r.pdfId, fileName: r.fileName })),
       pdfTotal: linkedResults.reduce((acc, r) => acc + r.pdfTotalRecords, 0),
-      pdfUnique: pdfUniqueSet.size,
+      pdfUnique: linkedResults.reduce((acc, r) => acc + r.pdfUniqueCount, 0),
       matchedCount,
       missingCount,
       wrongInspCount,
@@ -558,10 +651,10 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
     });
   }
 
-  // Also include PDFs whose inspector is NOT in Excel on targetDate (e.g. inspector has 0 rows in Excel!)
   for (const r of perPdfResults) {
     if (r.resolvedInspectorKey !== INSPECTOR_ALL && !handledInspectorKeys.has(r.resolvedInspectorKey)) {
       handledInspectorKeys.add(r.resolvedInspectorKey);
+      const linkedResults = perPdfResults.filter((x) => x.resolvedInspectorKey === r.resolvedInspectorKey);
       inspectorsSummary.push({
         inspectorKey: r.resolvedInspectorKey,
         inspectorName: r.resolvedInspectorName,
@@ -571,15 +664,15 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
         excelDuplicates: 0,
         missingCellRows: 0,
         hasPdf: true,
-        pdfFiles: [{ pdfId: r.pdfId, fileName: r.fileName }],
-        pdfTotal: r.pdfTotalRecords,
-        pdfUnique: r.pdfUniqueCount,
-        matchedCount: r.matched.length,
-        missingCount: r.missingCompletely.length,
-        wrongInspCount: r.wrongInspector.length,
-        wrongDateCount: r.wrongDate.length,
+        pdfFiles: linkedResults.map((x) => ({ pdfId: x.pdfId, fileName: x.fileName })),
+        pdfTotal: linkedResults.reduce((s, x) => s + x.pdfTotalRecords, 0),
+        pdfUnique: linkedResults.reduce((s, x) => s + x.pdfUniqueCount, 0),
+        matchedCount: linkedResults.reduce((s, x) => s + x.matched.length, 0),
+        missingCount: linkedResults.reduce((s, x) => s + x.missingCompletely.length, 0),
+        wrongInspCount: linkedResults.reduce((s, x) => s + x.wrongInspector.length, 0),
+        wrongDateCount: linkedResults.reduce((s, x) => s + x.wrongDate.length, 0),
         extraCount: 0,
-        mismatchCount: r.fieldMismatches.length,
+        mismatchCount: linkedResults.reduce((s, x) => s + x.fieldMismatches.length, 0),
         auditStatus: 'has_issues',
       });
     }
@@ -597,11 +690,13 @@ export function runReconciliation(excelParsed, pdfEntries = [], options = {}) {
 
   const summary = {
     targetDate,
-    isFilteredByDate: Boolean(filterByDate),
+    isPerPdfDateMode,
+    scopedDatesCount: scopedDates.length,
+    isFilteredByDate: Boolean(filterBySingleDate || isPerPdfDateMode),
     excelTotalRowsAllDates: allRows.length,
-    excelRowsOnDate: dateRows.length,
-    excelUniqueOnDate: dateByContainer.size,
-    excelInspectorsCountOnDate: dateRowsByInspector.size,
+    excelRowsOnDate: scopedExcelRows.length,
+    excelUniqueOnDate: globalScopeSlice.byContainer.size,
+    excelInspectorsCountOnDate: globalScopeSlice.byInspector.size,
     pdfFilesCount: perPdfResults.length,
     pdfTotalRecords: perPdfResults.reduce((s, r) => s + r.pdfTotalRecords, 0),
     pdfUniqueRecords: perPdfResults.reduce((s, r) => s + r.pdfUniqueCount, 0),

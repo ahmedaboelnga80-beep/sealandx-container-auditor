@@ -109,9 +109,16 @@ export async function generateAuditReportBuffer(result, meta = {}) {
   titleCell.alignment = { vertical: 'middle', horizontal: 'center' };
   summarySheet.getRow(1).height = 34;
 
+  const targetDateLabel =
+    summary.targetDate === '__ALL__'
+      ? 'كل التواريخ'
+      : summary.targetDate === '__PER_PDF__'
+      ? `تلقائي حسب تاريخ كل PDF (${summary.scopedDatesCount || 0} يوم)`
+      : summary.targetDate;
+
   const metaRows = [
-    ['ملف الإكسيل', excelName, 'اسم الشيت', sheetName, 'تاريخ المراجعة المستهدف', summary.targetDate === '__ALL__' ? 'كل التواريخ' : summary.targetDate],
-    ['عدد ملفات الـ PDF', summary.pdfFilesCount, 'إجمالي صفوف الإكسيل باليوم', summary.excelRowsOnDate, 'وقت إنشاء التقرير', nowStr],
+    ['ملف الإكسيل', excelName, 'اسم الشيت', sheetName, 'تاريخ المراجعة المستهدف', targetDateLabel],
+    ['عدد ملفات الـ PDF', summary.pdfFilesCount, 'إجمالي صفوف الإكسيل بالنطاق', summary.excelRowsOnDate, 'وقت إنشاء التقرير', nowStr],
   ];
 
   metaRows.forEach((vals, idx) => {

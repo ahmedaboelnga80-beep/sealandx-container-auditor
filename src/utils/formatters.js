@@ -3,7 +3,12 @@
  */
 export function buildWhatsAppSummary(result, meta = {}) {
   const { summary } = result;
-  const dateLabel = summary.targetDate === '__ALL__' ? 'كل التواريخ' : summary.targetDate;
+  const dateLabel =
+    summary.targetDate === '__ALL__'
+      ? 'كل التواريخ'
+      : summary.targetDate === '__PER_PDF__'
+      ? `تلقائي حسب كل PDF (${summary.scopedDatesCount || 0} يوم)`
+      : summary.targetDate;
   const lines = [];
 
   lines.push(`📋 *تقرير مراجعة ومطابقة الحاويات*`);

@@ -221,10 +221,10 @@ export default function AuditTabs({
 
   return (
     <section className={`rounded-2xl border shadow-sm overflow-hidden ${cardBg}`}>
-      {/* Top Toolbar: PDF Filter Pills + Search + Copy Actions */}
+      {/* Top Toolbar: PDF Filter Pills (<=6) or Select Dropdown (>6 for 100+ PDFs) + Search + Copy Actions */}
       <div className={`p-3.5 sm:p-4 border-b space-y-3 ${dark ? 'border-slate-800' : 'border-slate-200'}`}>
         {/* Multi-PDF Filter Bar */}
-        {result.perPdfResults.length > 1 && (
+        {result.perPdfResults.length > 1 && result.perPdfResults.length <= 6 && (
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className={`text-xs font-bold ml-1 ${dark ? 'text-slate-400' : 'text-slate-500'}`}>تصفية حسب الملف:</span>
             <button
@@ -256,6 +256,34 @@ export default function AuditTabs({
                 {p.resolvedInspectorName} ({p.pdfUniqueCount})
               </button>
             ))}
+          </div>
+        )}
+
+        {result.perPdfResults.length > 6 && (
+          <div className="flex items-center gap-2 flex-wrap">
+            <label htmlFor="pdf-scope-select" className={`text-xs font-bold ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
+              تصفية حسب ملف PDF ({result.perPdfResults.length} ملف):
+            </label>
+            <select
+              id="pdf-scope-select"
+              name="pdf-scope-select"
+              value={activePdfFilter}
+              onChange={(e) => onSelectPdfFilter(e.target.value)}
+              className={`rounded-xl border px-3 py-1.5 text-xs font-semibold max-w-full sm:max-w-md focus:outline-none focus:ring-2 focus:ring-blue-500 ${
+                dark
+                  ? 'bg-slate-800 border-slate-700 text-slate-100'
+                  : 'bg-slate-50 border-slate-300 text-slate-900'
+              }`}
+            >
+              <option value="ALL">الكل (مجمع — {result.perPdfResults.length} ملف PDF)</option>
+              {result.perPdfResults.map((p) => (
+                <option key={p.pdfId} value={p.pdfId}>
+                  {p.fileName} — {p.resolvedInspectorName}
+                  {p.effectiveDate ? ` [${p.effectiveDate}]` : ''} ({p.pdfUniqueCount} حاوية
+                  {p.missingCompletely.length > 0 ? ` • ناقص ${p.missingCompletely.length}` : ''})
+                </option>
+              ))}
+            </select>
           </div>
         )}
 
@@ -362,7 +390,7 @@ export default function AuditTabs({
                 </tr>
               </thead>
               <tbody className={`divide-y ${divideCls}`}>
-                {filtered.missing.map((item, idx) => (
+                {filtered.missing.slice(0, matchedLimit).map((item, idx) => (
                   <tr
                     key={`${item.pdfId}-${item.container}-${idx}`}
                     onClick={() => onInspectItem({ ...item, targetDate: result.summary.targetDate })}
@@ -421,7 +449,7 @@ export default function AuditTabs({
                 </tr>
               </thead>
               <tbody className={`divide-y ${divideCls}`}>
-                {filtered.wrongInspector.map((item, idx) => (
+                {filtered.wrongInspector.slice(0, matchedLimit).map((item, idx) => (
                   <tr
                     key={`${item.pdfId}-${item.container}-${idx}`}
                     onClick={() => onInspectItem({ ...item, targetDate: result.summary.targetDate })}
@@ -526,7 +554,7 @@ export default function AuditTabs({
                 </tr>
               </thead>
               <tbody className={`divide-y ${divideCls}`}>
-                {filtered.extra.map((item, idx) => (
+                {filtered.extra.slice(0, matchedLimit).map((item, idx) => (
                   <tr
                     key={`${item.inspectorName}-${item.container}-${idx}`}
                     onClick={() =>
@@ -709,7 +737,7 @@ export default function AuditTabs({
                   </tr>
                 </thead>
                 <tbody className={`divide-y ${divideCls}`}>
-                  {filtered.mismatches.map((item, idx) => (
+                  {filtered.mismatches.slice(0, matchedLimit).map((item, idx) => (
                     <tr
                       key={`${item.pdfId}-${item.container}-${idx}`}
                       onClick={() => onInspectItem({ ...item, targetDate: result.summary.targetDate })}
@@ -867,6 +895,22 @@ export default function AuditTabs({
               )}
             </div>
           )
+        )}
+
+        {/* Generic Load More for other large tabs when handling 100+ PDFs */}
+        {((activeTab === 'missing' && filtered.missing.length > matchedLimit) ||
+          (activeTab === 'wrong_inspector' && filtered.wrongInspector.length > matchedLimit) ||
+          (activeTab === 'extra' && filtered.extra.length > matchedLimit) ||
+          (activeTab === 'mismatches' && filtered.mismatches.length > matchedLimit)) && (
+          <div className="p-3 text-center border-t border-slate-200 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => setMatchedLimit((n) => n + 200)}
+              className="px-4 py-1.5 rounded-lg text-xs font-bold bg-blue-600/10 text-blue-600 hover:bg-blue-600/20 cursor-pointer"
+            >
+              عرض المزيد من النتائج (+200 صف)
+            </button>
+          </div>
         )}
       </div>
     </section>

@@ -139,7 +139,13 @@ export default function SummaryDashboard({
             <div className="flex items-center gap-2">
               <Users className="w-4 h-4 text-blue-600" />
               <h3 className="font-bold text-sm">
-                ملخص جميع المفتشين في الشيت ({summary.targetDate === '__ALL__' ? 'كل التواريخ' : summary.targetDate})
+                ملخص جميع المفتشين في الشيت (
+                {summary.targetDate === '__ALL__'
+                  ? 'كل التواريخ'
+                  : summary.targetDate === '__PER_PDF__'
+                  ? `متعدد الأيام — ${summary.scopedDatesCount || 0} يوم`
+                  : summary.targetDate}
+                )
               </h3>
               <span
                 className={`text-xs px-2 py-0.5 rounded-full font-semibold ${
@@ -203,8 +209,10 @@ export default function SummaryDashboard({
                           )}
                         </div>
                         {insp.pdfFiles.length > 0 && (
-                          <div className={`text-[11px] font-normal mono-ltr text-right truncate max-w-[220px] ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
-                            {insp.pdfFiles.map((f) => f.fileName).join(' + ')}
+                          <div className={`text-[11px] font-normal mono-ltr text-right truncate max-w-[240px] ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
+                            {insp.pdfFiles.length <= 2
+                              ? insp.pdfFiles.map((f) => f.fileName).join(' + ')
+                              : `${insp.pdfFiles.length} ملفات PDF (${insp.pdfFiles[0].fileName} ...)`}
                           </div>
                         )}
                       </td>

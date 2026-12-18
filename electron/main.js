@@ -52,6 +52,81 @@ function createWindow() {
   });
 }
 
+/**
+ * Recursively collect all .pdf files inside a folder (sorted cleanly by relative path).
+ */
+function collectPdfFilesFromDir(rootDir, maxCount = 200) {
+  const results = [];
+  function walk(currentDir) {
+    if (results.length >= maxCount) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    for (const entry of entries) {
+      if (results.length >= maxCount) break;
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.pdf')) {
+        results.push({
+          filePath: fullPath,
+          fileName: entry.name,
+        });
+      }
+    }
+  }
+  walk(rootDir);
+  return results;
+}
+
+// IPC: Native Windows multi-PDF file picker (no browser multi-select count limit — supports 100+ PDFs)
+ipcMain.handle('select-pdf-files', async () => {
+  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+    title: 'اختيار تقارير الـ PDF (يمكن اختيار حتى 100+ ملف دفعة واحدة)',
+    properties: ['openFile', 'multiSelections'],
+    filters: [{ name: 'PDF Reports', extensions: ['pdf'] }],
+  });
+
+  if (canceled || !filePaths || filePaths.length === 0) {
+    return { canceled: true, files: [] };
+  }
+
+  const files = filePaths
+    .filter((p) => p.toLowerCase().endsWith('.pdf'))
+    .map((p) => ({ filePath: p, fileName: path.basename(p) }));
+
+  return { canceled: false, files };
+});
+
+// IPC: Native Windows folder picker to import all PDFs inside a folder in 1 click
+ipcMain.handle('select-pdf-folder', async () => {
+  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+    title: 'اختيار مجلد يحتوي على ملفات الـ PDF (حتى 100+ ملف)',
+    properties: ['openDirectory'],
+  });
+
+  if (canceled || !filePaths || filePaths.length === 0) {
+    return { canceled: true, folderPath: '', files: [] };
+  }
+
+  const folderPath = filePaths[0];
+  const files = collectPdfFilesFromDir(folderPath, 200);
+  return { canceled: false, folderPath, files };
+});
+
+// IPC: Stream-read a single local PDF file on demand so 100+ PDFs never spike RAM
+ipcMain.handle('read-file-bytes', async (_event, filePath) => {
+  if (!filePath || typeof filePath !== 'string' || !fs.existsSync(filePath)) {
+    throw new Error('الملف غير موجود على القرص');
+  }
+  const buf = await fs.promises.readFile(filePath);
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+});
+
 // IPC: Native Windows Save File dialog for formatted .xlsx audit reports
 ipcMain.handle('save-excel-file', async (_event, byteArray, suggestedName) => {
   const defaultPath = path.join(app.getPath('documents'), suggestedName || 'Audit_Report.xlsx');

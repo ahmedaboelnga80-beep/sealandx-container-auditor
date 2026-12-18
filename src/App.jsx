@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Container,
   Download,
@@ -14,10 +14,17 @@ import {
   FolderOpen,
   Sparkles,
   RotateCcw,
+  Square,
 } from 'lucide-react';
 import { loadExcelWorkbook, parseExcelSheet } from './core/excelParser.js';
 import { parsePdfArrayBuffer } from './core/pdfBrowserLoader.js';
-import { DATE_ALL, INSPECTOR_AUTO, resolveDefaultDate, runReconciliation } from './core/reconciler.js';
+import {
+  DATE_ALL,
+  DATE_PER_PDF,
+  INSPECTOR_AUTO,
+  resolveDefaultDate,
+  runReconciliation,
+} from './core/reconciler.js';
 import { generateAuditReportBuffer } from './core/reportExporter.js';
 import { buildWhatsAppSummary } from './utils/formatters.js';
 import {
@@ -34,6 +41,12 @@ import AuditTabs from './components/AuditTabs.jsx';
 import SideBySideModal from './components/SideBySideModal.jsx';
 import ColumnMapModal from './components/ColumnMapModal.jsx';
 
+const MAX_PDF_LIMIT = 200; // Advertised 100+ PDFs with safe ceiling of 200
+
+function nextTick() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 export default function App() {
   const [dark, setDark] = useState(() => {
     try {
@@ -49,6 +62,7 @@ export default function App() {
   const [excelParsed, setExcelParsed] = useState(null);
 
   const [pdfEntries, setPdfEntries] = useState([]);
+  const [failedPdfImports, setFailedPdfImports] = useState([]);
   const [targetDate, setTargetDate] = useState('');
 
   const [activeTab, setActiveTab] = useState('missing');
@@ -58,6 +72,9 @@ export default function App() {
   const [showIosTip, setShowIosTip] = useState(() => isIOSSafariBrowser());
 
   const [isBusy, setIsBusy] = useState(false);
+  const [importProgress, setImportProgress] = useState(null); // { current, total, fileName, ok, failed }
+  const cancelImportRef = useRef(false);
+
   const [isExporting, setIsExporting] = useState(false);
   const [toast, setToast] = useState(null);
 
@@ -71,7 +88,7 @@ export default function App() {
     }
   }, [dark]);
 
-  // Prevent browser/Electron from navigating away when a file is dropped outside a dropzone
+  // Prevent browser/Electron from navigating away when files are dropped outside a dropzone
   useEffect(() => {
     const prevent = (e) => e.preventDefault();
     window.addEventListener('dragover', prevent);
@@ -88,7 +105,7 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), toast.action ? 8000 : 3500);
+    const t = setTimeout(() => setToast(null), toast.action ? 8000 : 4000);
     return () => clearTimeout(t);
   }, [toast]);
 
@@ -114,7 +131,10 @@ export default function App() {
       pdfEntries.map((e) => e.parsed)
     );
     setTargetDate((prev) => {
-      if (prev && (prev === DATE_ALL || excelParsed.availableDates.includes(prev))) {
+      if (
+        prev &&
+        (prev === DATE_ALL || prev === DATE_PER_PDF || excelParsed.availableDates.includes(prev))
+      ) {
         return prev;
       }
       return autoDate;
@@ -157,35 +177,158 @@ export default function App() {
     }
   };
 
-  const handlePdfFiles = async (files) => {
+  /**
+   * Core resilient batch PDF importer supporting up to 100+ PDFs with:
+   *  - Streaming byte reads (one file at a time, minimal RAM)
+   *  - Live progress bar + Cancel button
+   *  - Per-file error isolation (1 bad PDF never blocks the other 99)
+   *  - Automatic DATE_PER_PDF switching when PDFs span multiple days
+   */
+  const runBatchPdfImport = async (items) => {
+    if (!items || items.length === 0) return;
+
+    const remainingSlots = Math.max(0, MAX_PDF_LIMIT - pdfEntries.length);
+    if (remainingSlots === 0) {
+      showToast(`وصلت للحد الأقصى (${MAX_PDF_LIMIT} ملف PDF). امسح بعض الملفات أولاً لإضافة المزيد.`, 'error');
+      return;
+    }
+
+    const batch = items.slice(0, remainingSlots);
+    const truncatedCount = items.length - batch.length;
+
+    cancelImportRef.current = false;
     setIsBusy(true);
+    setImportProgress({
+      current: 0,
+      total: batch.length,
+      fileName: batch[0]?.fileName || '',
+      ok: 0,
+      failed: 0,
+    });
+
+    const newEntries = [];
+    const newFailures = [];
+    let okCount = 0;
+
     try {
-      const newEntries = [];
-      for (const file of files) {
-        const buf = await file.arrayBuffer();
-        const parsed = await parsePdfArrayBuffer(buf, file.name);
-        newEntries.push({
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          parsed,
-          selectedInspector: INSPECTOR_AUTO,
+      for (let i = 0; i < batch.length; i++) {
+        if (cancelImportRef.current) break;
+
+        const item = batch[i];
+        setImportProgress({
+          current: i + 1,
+          total: batch.length,
+          fileName: item.fileName,
+          ok: okCount,
+          failed: newFailures.length,
         });
-      }
-      setPdfEntries((prev) => [...prev, ...newEntries]);
-      // If a PDF brings a specific date that exists in Excel, align targetDate automatically
-      if (excelParsed && newEntries.length > 0) {
-        const pdfDate = newEntries.find((e) => e.parsed.detectedDate)?.parsed.detectedDate;
-        if (pdfDate && excelParsed.availableDates.includes(pdfDate)) {
-          setTargetDate(pdfDate);
+
+        // Yield to browser paint loop so progress bar & Cancel button stay responsive for 100+ PDFs
+        await nextTick();
+
+        try {
+          const bytes = await item.readBytes();
+          const parsed = await parsePdfArrayBuffer(bytes, item.fileName);
+          newEntries.push({
+            id: `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`,
+            parsed,
+            selectedInspector: INSPECTOR_AUTO,
+          });
+          okCount++;
+        } catch (err) {
+          console.error(`Failed to parse PDF "${item.fileName}":`, err);
+          newFailures.push({
+            fileName: item.fileName,
+            error: err?.message || 'خطأ غير متوقع',
+          });
         }
       }
-      const totalC = newEntries.reduce((s, e) => s + e.parsed.uniqueCount, 0);
-      showToast(`تمت إضافة ${newEntries.length} ملف PDF (إجمالي ${totalC} حاوية)`);
-    } catch (err) {
-      console.error(err);
-      showToast(`تعذر قراءة ملف الـ PDF: ${err?.message || 'خطأ غير متوقع'}`, 'error');
+
+      if (newEntries.length > 0) {
+        const combinedAfter = [...pdfEntries, ...newEntries];
+        setPdfEntries(combinedAfter);
+
+        if (excelParsed) {
+          const excelDateSet = new Set(excelParsed.availableDates || []);
+          const uniquePdfDates = [
+            ...new Set(combinedAfter.map((e) => e.parsed.detectedDate).filter(Boolean)),
+          ];
+          if (uniquePdfDates.length >= 2) {
+            setTargetDate(DATE_PER_PDF);
+          } else if (uniquePdfDates.length === 1 && excelDateSet.has(uniquePdfDates[0])) {
+            setTargetDate(uniquePdfDates[0]);
+          }
+        }
+      }
+
+      if (newFailures.length > 0) {
+        setFailedPdfImports((prev) => [...newFailures, ...prev].slice(0, 50));
+      }
+
+      const totalContainers = newEntries.reduce((s, e) => s + e.parsed.uniqueCount, 0);
+      if (newEntries.length > 0 && newFailures.length === 0) {
+        const extraNote = truncatedCount > 0 ? ` (تم تجاهل ${truncatedCount} ملف لتجاوز الحد)` : '';
+        const cancelNote = cancelImportRef.current ? ' (تم الإيقاف يدوياً)' : '';
+        showToast(
+          `تمت إضافة ${newEntries.length} ملف PDF بنجاح (إجمالي ${totalContainers.toLocaleString('en-US')} حاوية)${extraNote}${cancelNote}`
+        );
+      } else if (newEntries.length > 0 && newFailures.length > 0) {
+        showToast(
+          `تمت إضافة ${newEntries.length} ملف (${totalContainers} حاوية) وتعذر قراءة ${newFailures.length} ملف`,
+          'error'
+        );
+      } else if (newFailures.length > 0) {
+        showToast(
+          `تعذر قراءة ملف الـ PDF: ${newFailures[0].error}`,
+          'error'
+        );
+      }
     } finally {
       setIsBusy(false);
+      setImportProgress(null);
+      cancelImportRef.current = false;
     }
+  };
+
+  const handlePdfFiles = async (files) => {
+    const pdfFiles = Array.from(files || []).filter(
+      (f) => f && (f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf'))
+    );
+    if (pdfFiles.length === 0) return;
+
+    const items = pdfFiles.map((file) => ({
+      fileName: file.name,
+      readBytes: () => file.arrayBuffer(),
+    }));
+    await runBatchPdfImport(items);
+  };
+
+  // Native Electron multi-PDF picker (supports 100+ PDFs with no Windows HTML input path cap)
+  const handleNativeSelectPdfFiles = async () => {
+    if (!window.electronAPI?.selectPdfFiles) return;
+    const res = await window.electronAPI.selectPdfFiles();
+    if (res.canceled || !res.files || res.files.length === 0) return;
+    const items = res.files.map((f) => ({
+      fileName: f.fileName,
+      readBytes: () => window.electronAPI.readFileBytes(f.filePath),
+    }));
+    await runBatchPdfImport(items);
+  };
+
+  // Native Electron folder picker (import an entire folder of 100+ PDFs in 1 click)
+  const handleNativeSelectPdfFolder = async () => {
+    if (!window.electronAPI?.selectPdfFolder) return;
+    const res = await window.electronAPI.selectPdfFolder();
+    if (res.canceled) return;
+    if (!res.files || res.files.length === 0) {
+      showToast('لم يتم العثور على أي ملفات PDF داخل المجلد المختار', 'error');
+      return;
+    }
+    const items = res.files.map((f) => ({
+      fileName: f.fileName,
+      readBytes: () => window.electronAPI.readFileBytes(f.filePath),
+    }));
+    await runBatchPdfImport(items);
   };
 
   const handleRemovePdf = (pdfId) => {
@@ -195,6 +338,7 @@ export default function App() {
 
   const handleClearPdfs = () => {
     setPdfEntries([]);
+    setFailedPdfImports([]);
     setActivePdfFilter('ALL');
   };
 
@@ -211,6 +355,7 @@ export default function App() {
     setCustomMapping(null);
     setExcelParsed(demo.excelParsed);
     setPdfEntries(demo.pdfEntries);
+    setFailedPdfImports([]);
     setTargetDate('2026-12-17');
     setActivePdfFilter('ALL');
     showToast('تم تحميل بيانات المحاكاة (تقرير MOHAMEDAYMAN + تقرير MOHMED IBRAHIM)');
@@ -222,6 +367,7 @@ export default function App() {
     setSelectedSheet('');
     setCustomMapping(null);
     setPdfEntries([]);
+    setFailedPdfImports([]);
     setTargetDate('');
     setActivePdfFilter('ALL');
     setInspectedItem(null);
@@ -232,7 +378,9 @@ export default function App() {
     setIsExporting(true);
     try {
       const dateTag =
-        result.summary.targetDate && result.summary.targetDate !== DATE_ALL
+        result.summary.targetDate === DATE_PER_PDF
+          ? `MultiDay_${result.summary.pdfFilesCount}PDFs`
+          : result.summary.targetDate && result.summary.targetDate !== DATE_ALL
           ? result.summary.targetDate
           : new Date().toISOString().slice(0, 10);
       const fileName = `Audit_Report_${dateTag}.xlsx`;
@@ -288,12 +436,17 @@ export default function App() {
 
   const platformBadge =
     platform === 'electron'
-      ? 'نسخة ويندوز'
+      ? 'نسخة ويندوز (حتى 100+ PDF)'
       : platform === 'android'
       ? 'نسخة أندرويد'
       : platform === 'ios'
       ? 'نسخة آيفون'
       : 'نسخة ويب / أوفلاين';
+
+  const progressPct =
+    importProgress && importProgress.total > 0
+      ? Math.round((importProgress.current / importProgress.total) * 100)
+      : 0;
 
   return (
     <div
@@ -318,7 +471,7 @@ export default function App() {
                 </span>
               </div>
               <p className="text-[11px] sm:text-xs text-slate-300 truncate">
-                مطابقة تقارير الـ PDF اليومية مع شيت الإكسيل (يعمل أوفلاين 100% بخصوصية تامة)
+                مطابقة تقارير الـ PDF اليومية (حتى 100+ ملف دفعة واحدة) مع شيت الإكسيل — أوفلاين 100%
               </p>
             </div>
           </div>
@@ -390,26 +543,70 @@ export default function App() {
         {/* Upload Zone */}
         <FileUploadPanel
           dark={dark}
+          platform={platform}
           excelWorkbook={excelWorkbook}
           excelParsed={excelParsed}
           pdfEntries={pdfEntries}
+          failedPdfImports={failedPdfImports}
           perPdfResults={result?.perPdfResults}
           availableInspectors={excelParsed?.availableInspectors}
           isBusy={isBusy}
           onExcelFile={handleExcelFile}
           onPdfFiles={handlePdfFiles}
+          onNativeSelectPdfFiles={handleNativeSelectPdfFiles}
+          onNativeSelectPdfFolder={handleNativeSelectPdfFolder}
           onRemovePdf={handleRemovePdf}
           onClearPdfs={handleClearPdfs}
+          onClearFailedImports={() => setFailedPdfImports([])}
           onChangePdfInspector={handleChangePdfInspector}
           onLoadDemo={handleLoadDemo}
         />
 
-        {/* Loading indicator */}
+        {/* Batch PDF Import Progress Bar */}
         {isBusy && (
-          <div className="flex items-center justify-center gap-2 py-4 text-sm font-bold text-blue-600">
-            <Loader2 className="w-5 h-5 animate-spin" />
-            <span>جاري قراءة وتحليل الملفات...</span>
-          </div>
+          <section
+            className={`rounded-2xl border p-4 shadow-sm space-y-2.5 ${
+              dark ? 'bg-slate-900 border-blue-800/70' : 'bg-white border-blue-200'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Loader2 className="w-5 h-5 animate-spin text-blue-600 shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-xs sm:text-sm font-bold text-blue-600 dark:text-blue-400">
+                    {importProgress
+                      ? `جاري قراءة ملف ${importProgress.current} من ${importProgress.total} (${progressPct}%)`
+                      : 'جاري قراءة وتحليل الملف...'}
+                  </p>
+                  {importProgress?.fileName && (
+                    <p className={`text-xs truncate mono-ltr text-right ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
+                      {importProgress.fileName}
+                    </p>
+                  )}
+                </div>
+              </div>
+              {importProgress && importProgress.total > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    cancelImportRef.current = true;
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-rose-600/15 text-rose-600 dark:text-rose-400 hover:bg-rose-600/25 transition cursor-pointer"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  إيقاف الاستيراد
+                </button>
+              )}
+            </div>
+            {importProgress && (
+              <div className={`w-full h-2.5 rounded-full overflow-hidden ${dark ? 'bg-slate-800' : 'bg-slate-200'}`}>
+                <div
+                  className="h-full bg-gradient-to-l from-blue-500 to-emerald-500 transition-all duration-150"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+            )}
+          </section>
         )}
 
         {/* Excel Config Bar (Sheet + Date + Column Mapping) */}
@@ -455,12 +652,13 @@ export default function App() {
                   name="date-selector"
                   value={targetDate}
                   onChange={(e) => setTargetDate(e.target.value)}
-                  className={`rounded-xl border px-2.5 py-1.5 text-xs sm:text-sm font-semibold mono-ltr focus:outline-none focus:ring-2 focus:ring-blue-500 ${
+                  className={`rounded-xl border px-2.5 py-1.5 text-xs sm:text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-blue-500 ${
                     dark
                       ? 'bg-slate-800 border-slate-700 text-slate-100'
                       : 'bg-slate-50 border-slate-300 text-slate-900'
                   }`}
                 >
+                  <option value={DATE_PER_PDF}>تلقائي حسب تاريخ كل PDF (متعدد الأيام)</option>
                   <option value={DATE_ALL}>كل التواريخ ({excelParsed.rows.length} صف)</option>
                   {excelParsed.availableDates.map((d) => (
                     <option key={d} value={d}>
@@ -514,7 +712,7 @@ export default function App() {
             <div className="max-w-xl mx-auto space-y-1.5">
               <h2 className="text-lg font-extrabold">ابدأ المراجعة في 3 خطوات سريعة</h2>
               <p className={`text-xs sm:text-sm ${dark ? 'text-slate-400' : 'text-slate-600'}`}>
-                1) ارفع شيت الإكسيل الشهري (مثل <span className="mono-ltr">PSCCHC-DEC Data-Entry.xlsx</span>) — 2) ارفع ملف PDF واحد أو عدة ملفات للمفتشين — 3) شاهد فوراً الحاويات الناقصة، المسجلة باسم مفتش آخر، الزيادة، التكرارات، واختلافات البيانات، وصدّر تقرير Excel منسق بضغطة زر!
+                1) ارفع شيت الإكسيل الشهري (مثل <span className="mono-ltr">PSCCHC-DEC Data-Entry.xlsx</span>) — 2) ارفع ملف PDF واحد أو حتى <strong>100+ ملف PDF</strong> (أو اختر مجلداً كاملاً دفعة واحدة) — 3) شاهد فوراً الحاويات الناقصة، المسجلة باسم مفتش آخر، الزيادة، التكرارات، واختلافات البيانات، وصدّر تقرير Excel منسق بضغطة زر!
               </p>
             </div>
             <button
