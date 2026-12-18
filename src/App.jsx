@@ -71,6 +71,17 @@ export default function App() {
     }
   }, [dark]);
 
+  // Prevent browser/Electron from navigating away when a file is dropped outside a dropzone
+  useEffect(() => {
+    const prevent = (e) => e.preventDefault();
+    window.addEventListener('dragover', prevent);
+    window.addEventListener('drop', prevent);
+    return () => {
+      window.removeEventListener('dragover', prevent);
+      window.removeEventListener('drop', prevent);
+    };
+  }, []);
+
   const showToast = (message, type = 'success', action = null) => {
     setToast({ message, type, action, id: Date.now() });
   };

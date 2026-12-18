@@ -58,7 +58,19 @@ export default function FileUploadPanel({
   return (
     <section className="grid grid-cols-1 lg:grid-cols-12 gap-4">
       {/* Excel Upload Card */}
-      <div className={`lg:col-span-5 rounded-2xl border shadow-sm p-4 sm:p-5 flex flex-col justify-between ${cardBase}`}>
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragExcel(true);
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) setDragExcel(false);
+        }}
+        onDrop={handleExcelDrop}
+        className={`lg:col-span-5 rounded-2xl border shadow-sm p-4 sm:p-5 flex flex-col justify-between transition ${cardBase} ${
+          dragExcel ? 'ring-2 ring-emerald-500' : ''
+        }`}
+      >
         <div>
           <div className="flex items-center justify-between gap-2 mb-3">
             <div className="flex items-center gap-2.5">
@@ -179,7 +191,19 @@ export default function FileUploadPanel({
       </div>
 
       {/* Multi-PDF Upload Card */}
-      <div className={`lg:col-span-7 rounded-2xl border shadow-sm p-4 sm:p-5 flex flex-col ${cardBase}`}>
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragPdf(true);
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) setDragPdf(false);
+        }}
+        onDrop={handlePdfDrop}
+        className={`lg:col-span-7 rounded-2xl border shadow-sm p-4 sm:p-5 flex flex-col transition ${cardBase} ${
+          dragPdf ? 'ring-2 ring-blue-500' : ''
+        }`}
+      >
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
