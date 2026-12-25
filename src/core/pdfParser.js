@@ -375,29 +375,63 @@ export function parsePdfTextPages(pages, fileName = 'report.pdf') {
 
 /**
  * Parse a PDF ArrayBuffer / Uint8Array using a provided pdfjs-dist library instance.
+ * Supports an optional reusable `PDFWorker` instance (`options.worker`) so 100+ PDFs
+ * in the browser reuse a single warm Web Worker instead of spawning 100 workers.
  */
-export async function parsePdfWithLib(arrayBuffer, fileName, pdfjsLib) {
-  const data = arrayBuffer instanceof Uint8Array ? new Uint8Array(arrayBuffer) : new Uint8Array(arrayBuffer);
-  const loadingTask = pdfjsLib.getDocument({
+export async function parsePdfWithLib(arrayBuffer, fileName, pdfjsLib, options = {}) {
+  const isNodeBuffer = typeof Buffer !== 'undefined' && Buffer.isBuffer(arrayBuffer);
+  const data = isNodeBuffer
+    ? new Uint8Array(arrayBuffer.buffer, arrayBuffer.byteOffset, arrayBuffer.byteLength).slice()
+    : arrayBuffer instanceof Uint8Array
+    ? arrayBuffer
+    : new Uint8Array(arrayBuffer);
+
+  const docParams = {
     data,
     useSystemFonts: true,
+    disableFontFace: true,
     isEvalSupported: false,
+    stopAtErrors: false,
     verbosity: 0,
-  });
+  };
 
-  const pdfDoc = await loadingTask.promise;
-  const pages = [];
-
-  for (let p = 1; p <= pdfDoc.numPages; p++) {
-    const page = await pdfDoc.getPage(p);
-    const textContent = await page.getTextContent();
-    const lines = reconstructLinesFromTextItems(textContent.items);
-    pages.push({ pageNumber: p, lines });
+  if (options.worker) {
+    docParams.worker = options.worker;
   }
 
-  if (typeof pdfDoc.destroy === 'function') {
-    await pdfDoc.destroy();
-  }
+  const loadingTask = pdfjsLib.getDocument(docParams);
+  let pdfDoc = null;
 
-  return parsePdfTextPages(pages, fileName);
+  try {
+    pdfDoc = await loadingTask.promise;
+    const pages = [];
+
+    for (let p = 1; p <= pdfDoc.numPages; p++) {
+      const page = await pdfDoc.getPage(p);
+      try {
+        const textContent = await page.getTextContent();
+        const lines = reconstructLinesFromTextItems(textContent.items);
+        pages.push({ pageNumber: p, lines });
+      } finally {
+        if (typeof page.cleanup === 'function') {
+          page.cleanup();
+        }
+      }
+    }
+
+    return parsePdfTextPages(pages, fileName);
+  } finally {
+    try {
+      if (pdfDoc && typeof pdfDoc.cleanup === 'function') {
+        await pdfDoc.cleanup();
+      }
+    } catch {
+      // ignore cleanup errors
+    }
+    try {
+      await loadingTask.destroy();
+    } catch {
+      // ignore destroy errors
+    }
+  }
 }

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FileSpreadsheet,
   FileText,
@@ -57,6 +57,7 @@ async function collectDroppedPdfFiles(dataTransfer) {
       // ignore unreadable entries
     }
   }
+  collected.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   return collected;
 }
 
@@ -90,6 +91,21 @@ export default function FileUploadPanel({
   const [visiblePdfLimit, setVisiblePdfLimit] = useState(15);
 
   const isElectron = platform === 'electron' && Boolean(window.electronAPI?.selectPdfFiles);
+  const isTouchMobile =
+    platform === 'android' ||
+    platform === 'ios' ||
+    (typeof navigator !== 'undefined' &&
+      (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent || '') ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)));
+  const showFolderPicker = isElectron || !isTouchMobile;
+
+  useEffect(() => {
+    if (pdfFolderInputRef.current) {
+      pdfFolderInputRef.current.webkitdirectory = true;
+      pdfFolderInputRef.current.setAttribute('webkitdirectory', '');
+      pdfFolderInputRef.current.setAttribute('directory', '');
+    }
+  }, []);
 
   const resultMap = useMemo(
     () => new Map((perPdfResults || []).map((r) => [r.pdfId, r])),
@@ -119,8 +135,12 @@ export default function FileUploadPanel({
   const handlePdfDrop = async (e) => {
     e.preventDefault();
     setDragPdf(false);
+    const hasDroppedItems =
+      (e.dataTransfer?.items?.length || 0) > 0 || (e.dataTransfer?.files?.length || 0) > 0;
     const files = await collectDroppedPdfFiles(e.dataTransfer);
-    if (files.length > 0) onPdfFiles(files);
+    if (files.length > 0 || hasDroppedItems) {
+      onPdfFiles(files, { fromFolderOrDrop: true });
+    }
   };
 
   const triggerAddPdfs = () => {
@@ -142,6 +162,11 @@ export default function FileUploadPanel({
   const cardBase = dark
     ? 'bg-slate-900 border-slate-800 text-slate-100'
     : 'bg-white border-slate-200 text-slate-900';
+
+  const totalPdfContainers = useMemo(
+    () => pdfEntries.reduce((sum, e) => sum + (e.parsed?.uniqueCount || 0), 0),
+    [pdfEntries]
+  );
 
   const countBadgeText =
     pdfEntries.length <= 100
@@ -296,9 +321,16 @@ export default function FileUploadPanel({
                 <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-blue-600/15 text-blue-600 dark:text-blue-400">
                   {countBadgeText}
                 </span>
+                {totalPdfContainers > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-600/15 text-emerald-700 dark:text-emerald-300">
+                    {totalPdfContainers.toLocaleString('en-US')} حاوية
+                  </span>
+                )}
               </div>
               <p className={`text-xs ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
-                يدعم إضافة حتى <strong>100+ ملف PDF</strong> دفعة واحدة أو اختيار مجلد كامل — مع كشف تلقائي للمفتش والتاريخ
+                {showFolderPicker
+                  ? 'يدعم إضافة حتى 100+ ملف PDF دفعة واحدة أو اختيار مجلد كامل — مع كشف تلقائي للمفتش والتاريخ'
+                  : 'يدعم اختيار حتى 100+ ملف PDF دفعة واحدة من تطبيق الملفات (اضغط تحديد الكل) — مع كشف تلقائي للمفتش والتاريخ'}
               </p>
             </div>
           </div>
@@ -317,20 +349,22 @@ export default function FileUploadPanel({
                 مسح الكل
               </button>
             )}
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={triggerAddPdfFolder}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer ${
-                dark
-                  ? 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-100'
-                  : 'border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-800'
-              }`}
-              title="استيراد كل ملفات الـ PDF داخل مجلد بضغطة واحدة"
-            >
-              <FolderPlus className="w-3.5 h-3.5 text-blue-600" />
-              مجلد PDFs
-            </button>
+            {showFolderPicker && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={triggerAddPdfFolder}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                  dark
+                    ? 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-100'
+                    : 'border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-800'
+                }`}
+                title="استيراد كل ملفات الـ PDF داخل مجلد بضغطة واحدة"
+              >
+                <FolderPlus className="w-3.5 h-3.5 text-blue-600" />
+                مجلد PDFs
+              </button>
+            )}
             <button
               type="button"
               disabled={isBusy}
@@ -338,7 +372,7 @@ export default function FileUploadPanel({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white transition cursor-pointer shadow-xs"
             >
               <Plus className="w-3.5 h-3.5" />
-              إضافة PDF
+              إضافة PDF (متعدد)
             </button>
           </div>
         </div>
@@ -354,7 +388,7 @@ export default function FileUploadPanel({
           className="hidden"
           onChange={(e) => {
             const files = Array.from(e.target.files || []);
-            if (files.length > 0) onPdfFiles(files);
+            onPdfFiles(files, { fromFolderOrDrop: true });
             e.target.value = '';
           }}
         />
@@ -370,7 +404,7 @@ export default function FileUploadPanel({
           className="hidden"
           onChange={(e) => {
             const files = Array.from(e.target.files || []);
-            if (files.length > 0) onPdfFiles(files);
+            onPdfFiles(files, { fromFolderOrDrop: true });
             e.target.value = '';
           }}
         />
@@ -411,7 +445,11 @@ export default function FileUploadPanel({
             }`}
           >
             <Upload className="w-8 h-8 mx-auto mb-2 text-blue-600" />
-            <p className="font-semibold text-sm">اسحب حتى 100+ ملف PDF (أو مجلد كامل) هنا أو اضغط للاختيار</p>
+            <p className="font-semibold text-sm">
+              {showFolderPicker
+                ? 'اسحب حتى 100+ ملف PDF (أو مجلد كامل) هنا أو اضغط للاختيار'
+                : 'اضغط هنا لاختيار حتى 100+ ملف PDF دفعة واحدة'}
+            </p>
             <p className={`text-xs mt-1 ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
               مثال: <span className="mono-ltr">Daily_20261217.pdf</span> — يدعم مراجعة يوم واحد أو شهر كامل دفعة واحدة
             </p>
@@ -513,6 +551,8 @@ export default function FileUploadPanel({
 
                     <div className="flex items-center gap-2 shrink-0">
                       <select
+                        id={`pdf-inspector-${entry.id}`}
+                        name={`pdf-inspector-${entry.id}`}
                         aria-label={`تحديد المفتش لملف ${p.fileName}`}
                         value={entry.selectedInspector || INSPECTOR_AUTO}
                         onChange={(e) => onChangePdfInspector(entry.id, e.target.value)}

@@ -17,7 +17,7 @@ import {
   Square,
 } from 'lucide-react';
 import { loadExcelWorkbook, parseExcelSheet } from './core/excelParser.js';
-import { parsePdfArrayBuffer } from './core/pdfBrowserLoader.js';
+import { parsePdfArrayBuffer, releasePdfWorker } from './core/pdfBrowserLoader.js';
 import {
   DATE_ALL,
   DATE_PER_PDF,
@@ -209,22 +209,26 @@ export default function App() {
     const newEntries = [];
     const newFailures = [];
     let okCount = 0;
+    let lastYieldTime = 0;
 
     try {
       for (let i = 0; i < batch.length; i++) {
         if (cancelImportRef.current) break;
 
         const item = batch[i];
-        setImportProgress({
-          current: i + 1,
-          total: batch.length,
-          fileName: item.fileName,
-          ok: okCount,
-          failed: newFailures.length,
-        });
-
-        // Yield to browser paint loop so progress bar & Cancel button stay responsive for 100+ PDFs
-        await nextTick();
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (i === 0 || now - lastYieldTime >= 32) {
+          setImportProgress({
+            current: i + 1,
+            total: batch.length,
+            fileName: item.fileName,
+            ok: okCount,
+            failed: newFailures.length,
+          });
+          // Yield periodically (~30fps) so progress bar & Cancel stay responsive without throttling 100+ PDFs
+          await nextTick();
+          lastYieldTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        }
 
         try {
           const bytes = await item.readBytes();
@@ -284,17 +288,30 @@ export default function App() {
         );
       }
     } finally {
+      releasePdfWorker();
       setIsBusy(false);
       setImportProgress(null);
       cancelImportRef.current = false;
     }
   };
 
-  const handlePdfFiles = async (files) => {
-    const pdfFiles = Array.from(files || []).filter(
-      (f) => f && (f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf'))
-    );
-    if (pdfFiles.length === 0) return;
+  const handlePdfFiles = async (files, meta = {}) => {
+    const allFiles = Array.from(files || []);
+    if (allFiles.length === 0) {
+      if (meta.fromFolderOrDrop) {
+        showToast('لم يتم العثور على أي ملفات PDF داخل الملفات أو المجلد المختار', 'error');
+      }
+      return;
+    }
+
+    const pdfFiles = allFiles
+      .filter((f) => f && (f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+
+    if (pdfFiles.length === 0) {
+      showToast('لم يتم العثور على أي ملفات PDF داخل الملفات أو المجلد المختار', 'error');
+      return;
+    }
 
     const items = pdfFiles.map((file) => ({
       fileName: file.name,
@@ -438,10 +455,10 @@ export default function App() {
     platform === 'electron'
       ? 'نسخة ويندوز (حتى 100+ PDF)'
       : platform === 'android'
-      ? 'نسخة أندرويد'
+      ? 'نسخة أندرويد (حتى 100+ PDF)'
       : platform === 'ios'
-      ? 'نسخة آيفون'
-      : 'نسخة ويب / أوفلاين';
+      ? 'نسخة آيفون (حتى 100+ PDF)'
+      : 'نسخة ويب / آيفون (حتى 100+ PDF)';
 
   const progressPct =
     importProgress && importProgress.total > 0
@@ -575,7 +592,11 @@ export default function App() {
                 <div className="min-w-0">
                   <p className="text-xs sm:text-sm font-bold text-blue-600 dark:text-blue-400">
                     {importProgress
-                      ? `جاري قراءة ملف ${importProgress.current} من ${importProgress.total} (${progressPct}%)`
+                      ? `جاري قراءة ملف ${importProgress.current} من ${importProgress.total} (${progressPct}%)${
+                          importProgress.total > 1
+                            ? ` — نجح: ${importProgress.ok}${importProgress.failed > 0 ? ` | تعذر: ${importProgress.failed}` : ''}`
+                            : ''
+                        }`
                       : 'جاري قراءة وتحليل الملف...'}
                   </p>
                   {importProgress?.fileName && (

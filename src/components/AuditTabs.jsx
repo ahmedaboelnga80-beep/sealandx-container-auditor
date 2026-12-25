@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Search,
   Copy,
@@ -30,6 +30,10 @@ export default function AuditTabs({
   const [matchedLimit, setMatchedLimit] = useState(100);
 
   const q = query.trim().toLowerCase();
+
+  useEffect(() => {
+    setMatchedLimit(100);
+  }, [activeTab, activePdfFilter, q, mismatchFilter]);
 
   const matchesPdf = (item) => {
     if (activePdfFilter === 'ALL') return true;
@@ -503,7 +507,7 @@ export default function AuditTabs({
                 </tr>
               </thead>
               <tbody className={`divide-y ${divideCls}`}>
-                {filtered.wrongDate.map((item, idx) => (
+                {filtered.wrongDate.slice(0, matchedLimit).map((item, idx) => (
                   <tr
                     key={`${item.pdfId}-${item.container}-${idx}`}
                     onClick={() => onInspectItem({ ...item, targetDate: result.summary.targetDate })}
@@ -611,7 +615,7 @@ export default function AuditTabs({
                         </tr>
                       </thead>
                       <tbody className={`divide-y ${divideCls}`}>
-                        {filtered.pdfInternalDups.map((d, i) => (
+                        {filtered.pdfInternalDups.slice(0, matchedLimit).map((d, i) => (
                           <tr key={i}>
                             <td className="py-2 px-3 font-extrabold mono-ltr text-right">{d.container}</td>
                             <td className="py-2 px-3">{d.fileName} ({d.inspectorName})</td>
@@ -642,7 +646,7 @@ export default function AuditTabs({
                         </tr>
                       </thead>
                       <tbody className={`divide-y ${divideCls}`}>
-                        {filtered.crossPdfDups.map((d, i) => (
+                        {filtered.crossPdfDups.slice(0, matchedLimit).map((d, i) => (
                           <tr key={i}>
                             <td className="py-2 px-3 font-extrabold mono-ltr text-right">{d.container}</td>
                             <td className="py-2 px-3 text-center font-bold">{d.pdfCount}</td>
@@ -673,7 +677,7 @@ export default function AuditTabs({
                         </tr>
                       </thead>
                       <tbody className={`divide-y ${divideCls}`}>
-                        {filtered.excelDups.map((d, i) => (
+                        {filtered.excelDups.slice(0, matchedLimit).map((d, i) => (
                           <tr key={i}>
                             <td className="py-2 px-3 font-extrabold mono-ltr text-right">{d.container}</td>
                             <td className="py-2 px-3 text-center">
@@ -798,7 +802,7 @@ export default function AuditTabs({
                 </tr>
               </thead>
               <tbody className={`divide-y ${divideCls}`}>
-                {filtered.qualityRows.slice(0, 200).map((qItem, idx) => (
+                {filtered.qualityRows.slice(0, matchedLimit).map((qItem, idx) => (
                   <tr key={idx} className={rowHover}>
                     <td className="py-2.5 px-3 tabular-nums">
                       #{qItem.row.serial || '—'} (صف {qItem.row.excelRowNumber})
@@ -900,8 +904,14 @@ export default function AuditTabs({
         {/* Generic Load More for other large tabs when handling 100+ PDFs */}
         {((activeTab === 'missing' && filtered.missing.length > matchedLimit) ||
           (activeTab === 'wrong_inspector' && filtered.wrongInspector.length > matchedLimit) ||
+          (activeTab === 'wrong_date' && filtered.wrongDate.length > matchedLimit) ||
           (activeTab === 'extra' && filtered.extra.length > matchedLimit) ||
-          (activeTab === 'mismatches' && filtered.mismatches.length > matchedLimit)) && (
+          (activeTab === 'mismatches' && filtered.mismatches.length > matchedLimit) ||
+          (activeTab === 'quality' && filtered.qualityRows.length > matchedLimit) ||
+          (activeTab === 'duplicates' &&
+            (filtered.pdfInternalDups.length > matchedLimit ||
+              filtered.crossPdfDups.length > matchedLimit ||
+              filtered.excelDups.length > matchedLimit))) && (
           <div className="p-3 text-center border-t border-slate-200 dark:border-slate-800">
             <button
               type="button"

@@ -11,7 +11,7 @@ import * as pdfjsLegacy from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 import { loadExcelWorkbook, parseExcelSheet } from '../src/core/excelParser.js';
 import { parsePdfWithLib } from '../src/core/pdfParser.js';
-import { INSPECTOR_AUTO, runReconciliation } from '../src/core/reconciler.js';
+import { DATE_PER_PDF, INSPECTOR_AUTO, resolveDefaultDate, runReconciliation } from '../src/core/reconciler.js';
 import { generateAuditReportBuffer } from '../src/core/reportExporter.js';
 
 const OUT_DIR = path.join(process.cwd(), 'test-output');
@@ -323,7 +323,123 @@ async function main() {
     'المطابقة الكاملة',
   ]);
 
-  console.log('\n✅ ALL 7 END-TO-END TESTS PASSED SUCCESSFULLY!');
+  console.log('8. Stress-testing 100 real multi-day PDFs (20 days x 5 inspectors = 2,000 containers)...');
+  const batchDir = path.join(OUT_DIR, 'batch-100-pdfs');
+  fs.mkdirSync(batchDir, { recursive: true });
+
+  const batchInspectors = ['MOHAMEDAYMAN', 'Mohamedtarek', 'Mohmed Ibrahim', 'Abdelrahman', 'abdelrman hussien'];
+  const batchWb = new ExcelJS.Workbook();
+  const batchSheet = batchWb.addWorksheet('DEC');
+  batchSheet.addRow([
+    'No.', 'Container no', 'SIZE', 'Shipping Line', 'TYPE', 'LOCATION', 'DATE', 'Time', 'Inspector', 'DMG',
+  ]);
+
+  const batchPdfPaths = [];
+  let batchSerial = 1;
+  let expectedMissing = 0;
+  let expectedWrongInspector = 0;
+  let expectedDmgMismatch = 0;
+
+  for (let day = 1; day <= 20; day++) {
+    const dayStr = `2026-12-${String(day).padStart(2, '0')}`;
+    const excelDateObj = new Date(Date.UTC(2026, 11, day));
+
+    for (let inspIdx = 0; inspIdx < batchInspectors.length; inspIdx++) {
+      const pdfIdx = (day - 1) * batchInspectors.length + inspIdx + 1; // 1..100
+      const inspName = batchInspectors[inspIdx];
+      const otherInsp = batchInspectors[(inspIdx + 1) % batchInspectors.length];
+      const pdfRows = [];
+
+      for (let c = 1; c <= 20; c++) {
+        const container = makeContainer('SLXU', pdfIdx * 100 + c);
+        const dmg = c === 5 && pdfIdx % 10 === 0 ? 'YES' : 'NO';
+        pdfRows.push({
+          no: c,
+          container,
+          size: '40',
+          type: 'HC',
+          line: 'MSK',
+          dmg,
+          time: `09:${String(c).padStart(2, '0')} AM`,
+        });
+
+        // Deliberate discrepancies across the 100 PDFs
+        if (c === 1 && pdfIdx % 20 === 0) {
+          // 5 completely missing containers (PDFs 20, 40, 60, 80, 100)
+          expectedMissing++;
+          continue;
+        }
+        const excelInspector = c === 2 && pdfIdx % 25 === 0 ? otherInsp : inspName;
+        if (excelInspector !== inspName) expectedWrongInspector++;
+
+        const excelDmg = c === 5 && pdfIdx % 10 === 0 ? 'NO' : dmg;
+        if (excelDmg !== dmg) expectedDmgMismatch++;
+
+        batchSheet.addRow([
+          batchSerial++,
+          container,
+          '40 ft',
+          'MSK',
+          'H.C',
+          'EXT',
+          excelDateObj,
+          '09:30:00',
+          excelInspector,
+          excelDmg,
+        ]);
+      }
+
+      const fileName = `Daily_202612${String(day).padStart(2, '0')}_P${String(pdfIdx).padStart(3, '0')}.pdf`;
+      const pPath = path.join(batchDir, fileName);
+      await createPdfFile(pPath, 'PSCCHC Daily Inspection Report', inspName, dayStr, pdfRows);
+      batchPdfPaths.push({ filePath: pPath, fileName });
+    }
+  }
+
+  const batchExcelPath = path.join(OUT_DIR, 'PSCCHC-DEC-100PDFs-Test.xlsx');
+  await batchWb.xlsx.writeFile(batchExcelPath);
+  const batchLoaded = loadExcelWorkbook(fs.readFileSync(batchExcelPath), 'PSCCHC-DEC-100PDFs-Test.xlsx');
+  const batchExcelParsed = parseExcelSheet(batchLoaded, batchLoaded.defaultSheet);
+
+  const t0 = Date.now();
+  const batchEntries = [];
+  for (let i = 0; i < batchPdfPaths.length; i++) {
+    const item = batchPdfPaths[i];
+    const parsed = await parsePdfWithLib(fs.readFileSync(item.filePath), item.fileName, pdfjsLegacy);
+    batchEntries.push({
+      id: `batch-${i + 1}`,
+      parsed,
+      selectedInspector: INSPECTOR_AUTO,
+    });
+  }
+  const parseMs = Date.now() - t0;
+
+  assert.equal(batchEntries.length, 100, 'Should parse all 100 PDFs');
+  const autoMode = resolveDefaultDate(batchExcelParsed, batchEntries.map((e) => e.parsed));
+  assert.equal(autoMode, DATE_PER_PDF, 'Multi-day 100 PDFs should auto-select DATE_PER_PDF mode');
+
+  const tRec = Date.now();
+  const batchRes = runReconciliation(batchExcelParsed, batchEntries, { targetDate: autoMode });
+  const recMs = Date.now() - tRec;
+
+  assert.equal(batchRes.summary.pdfFilesCount, 100);
+  assert.equal(batchRes.summary.pdfUniqueRecords, 2000);
+  assert.equal(batchRes.summary.missingCompletelyCount, expectedMissing);
+  assert.equal(batchRes.summary.wrongInspectorCount, expectedWrongInspector);
+  assert.equal(batchRes.summary.fieldMismatchesCount, expectedDmgMismatch);
+  assert.equal(batchRes.summary.matchedCount, 2000 - expectedMissing - expectedWrongInspector);
+
+  const batchExportBytes = await generateAuditReportBuffer(batchRes, {
+    excelFileName: 'PSCCHC-DEC-100PDFs-Test.xlsx',
+    excelSheetName: 'DEC',
+  });
+  const batchReloaded = loadExcelWorkbook(batchExportBytes, 'Audit_Report_100PDFs.xlsx');
+  assert.equal(batchReloaded.sheetNames.length, 8);
+  console.log(
+    `   -> 100 PDFs parsed in ${parseMs}ms, reconciled in ${recMs}ms, exported ${(batchExportBytes.byteLength / 1024).toFixed(1)} KB Excel report!`
+  );
+
+  console.log('\n✅ ALL 8 END-TO-END TESTS (INCLUDING 100-PDF STRESS TEST) PASSED SUCCESSFULLY!');
 }
 
 main().catch((err) => {
